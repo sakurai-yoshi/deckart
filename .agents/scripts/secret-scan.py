@@ -224,6 +224,29 @@ def scan(repo: Path, mode: str) -> list[Finding]:
     return sorted(findings)
 
 
+def _scan_rev_list_objects(
+    repo: Path, objects: list[str], scanned: set[tuple[str, str]]
+) -> set[Finding]:
+    findings: set[Finding] = set()
+    for entry in objects:
+        oid, _, relative = entry.partition(" ")
+        if not oid:
+            continue
+        if relative.startswith('"'):
+            relative = ast.literal_eval(relative)
+        relative = relative or "[commit-or-tag]"
+        key = (oid, relative)
+        if key in scanned:
+            continue
+        scanned.add(key)
+        kind = run_git(repo, "cat-file", "-t", oid).strip()
+        if kind not in {b"blob", b"commit", b"tag"}:
+            continue
+        content = run_git(repo, "cat-file", "-p", oid)
+        findings.update(scan_blob(relative, content, "outgoing"))
+    return findings
+
+
 def scan_push(repo: Path, updates: str) -> list[Finding]:
     """Read Git's pre-push records; inspect only objects introduced by each update."""
     findings: set[Finding] = set()
@@ -248,21 +271,38 @@ def scan_push(repo: Path, updates: str) -> list[Finding]:
         objects = run_git(repo, *arguments).decode("utf-8", errors="surrogateescape").splitlines()
         # Include annotated tag content as well as the reachable commits and blobs.
         objects.append(local_oid)
-        for entry in objects:
-            oid, _, relative = entry.partition(" ")
-            if relative.startswith('"'):
-                relative = ast.literal_eval(relative)
-            relative = relative or "[commit-or-tag]"
-            key = (oid, relative)
-            if key in scanned:
-                continue
-            scanned.add(key)
-            kind = run_git(repo, "cat-file", "-t", oid).strip()
-            if kind not in {b"blob", b"commit", b"tag"}:
-                continue
-            content = run_git(repo, "cat-file", "-p", oid)
-            findings.update(scan_blob(relative, content, "outgoing"))
+        findings.update(_scan_rev_list_objects(repo, objects, scanned))
     return sorted(findings)
+
+
+def scan_outgoing(repo: Path) -> list[Finding]:
+    """Inspect commits, trees, and blobs on HEAD not yet present on upstream or remotes."""
+    head_result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if head_result.returncode != 0:
+        return []
+    head_oid = head_result.stdout.decode("utf-8", errors="replace").strip()
+
+    upstream_result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "@{upstream}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if upstream_result.returncode == 0:
+        upstream_oid = upstream_result.stdout.decode("utf-8", errors="replace").strip()
+        arguments = ["rev-list", "--objects", head_oid, "--not", upstream_oid]
+    else:
+        remotes = run_git(repo, "for-each-ref", "--format=%(objectname)", "refs/remotes").strip()
+        arguments = (
+            ["rev-list", "--objects", head_oid, "--not", "--remotes"]
+            if remotes
+            else ["rev-list", "--objects", head_oid]
+        )
+
+    objects = run_git(repo, *arguments).decode("utf-8", errors="surrogateescape").splitlines()
+    objects.append(head_oid)
+    return sorted(_scan_rev_list_objects(repo, objects, set()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -272,13 +312,36 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument("--staged", action="store_true")
     modes.add_argument("--working", action="store_true")
     modes.add_argument("--all", action="store_true")
+    modes.add_argument("--outgoing", action="store_true", help="Scan unpushed commits on HEAD")
     modes.add_argument("--pre-push", action="store_true", help="Read native Git pre-push records from stdin")
     args = parser.parse_args(argv)
-    mode = "pre-push" if args.pre_push else "staged" if args.staged else "working" if args.working else "all"
+    mode = (
+        "pre-push"
+        if args.pre_push
+        else "outgoing"
+        if args.outgoing
+        else "staged"
+        if args.staged
+        else "working"
+        if args.working
+        else "all"
+    )
 
     try:
         repo = git_root(Path(args.repo))
-        findings = scan_push(repo, sys.stdin.read()) if args.pre_push else scan(repo, mode)
+        if args.outgoing:
+            findings = scan_outgoing(repo)
+        elif args.pre_push:
+            if sys.stdin.isatty():
+                findings = scan_outgoing(repo)
+            else:
+                raw_updates = sys.stdin.read()
+                if not raw_updates.strip() and "GIT_DIR" not in os.environ:
+                    findings = scan_outgoing(repo)
+                else:
+                    findings = scan_push(repo, raw_updates)
+        else:
+            findings = scan(repo, mode)
     except (OSError, ScanError, SyntaxError, ValueError) as exc:
         print(f"secret-scan: unavailable: {exc}", file=sys.stderr)
         return 2
